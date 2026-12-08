@@ -1,6 +1,6 @@
 import base64
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Final, cast
 from unittest.mock import MagicMock
 
@@ -9,6 +9,8 @@ import pytest
 import litellm
 from litellm.llms.gemini.realtime.transformation import GEMINI_LIVE_DOCUMENTED_VOICES, GeminiRealtimeConfig
 from litellm.types.llms.gemini import BidiGenerateContentServerMessage
+from litellm.types.llms.openai import OpenAIRealtimeEvents
+from litellm.types.realtime import RealtimeResponseTransformInput
 
 
 def test_gemini_realtime_transformation_session_created():
@@ -1020,71 +1022,6 @@ def test_gemini_tool_call_emits_response_created_preamble():
     assert result["current_response_id"] == responses[0]["response"]["id"]
 
 
-def test_gemini_tool_call_keeps_response_open_for_post_tool_model_turn():
-    """La parole qui suit un appel d'outil appartient à la MÊME réponse : pas de
-    nouveau response.created, et l'identifiant de réponse ne bouge pas."""
-    config = GeminiRealtimeConfig()
-    logging_obj = MagicMock()
-    logging_obj.litellm_trace_id = "trace_123"
-
-    session_configuration_request = json.dumps(
-        {
-            "setup": {
-                "model": "gemini-1.5-flash",
-                "generationConfig": {"responseModalities": ["TEXT"]},
-            }
-        }
-    )
-
-    tool_result = config.transform_realtime_response(
-        json.dumps(
-            {
-                "toolCall": {
-                    "functionCalls": [
-                        {
-                            "id": "call_123",
-                            "name": "get_weather",
-                            "args": {"location": "San Francisco"},
-                        }
-                    ]
-                }
-            }
-        ),
-        "gemini-2.5-flash",
-        logging_obj,
-        realtime_response_transform_input={
-            "session_configuration_request": session_configuration_request,
-            "current_output_item_id": None,
-            "current_response_id": None,
-            "current_conversation_id": None,
-            "current_delta_chunks": [],
-            "current_item_chunks": [],
-            "current_delta_type": None,
-        },
-    )
-
-    tool_response_id = tool_result["response"][0]["response"]["id"]
-    assert tool_result["current_output_item_id"] is None
-    assert tool_result["current_response_id"] == tool_response_id
-
-    post_tool_result = config.transform_realtime_response(
-        json.dumps({"serverContent": {"modelTurn": {"parts": [{"text": "The weather is sunny."}]}}}),
-        "gemini-2.5-flash",
-        logging_obj,
-        realtime_response_transform_input={
-            "session_configuration_request": session_configuration_request,
-            "current_output_item_id": tool_result["current_output_item_id"],
-            "current_response_id": tool_result["current_response_id"],
-            "current_conversation_id": tool_result["current_conversation_id"],
-            "current_delta_chunks": tool_result["current_delta_chunks"],
-            "current_item_chunks": tool_result["current_item_chunks"],
-            "current_delta_type": tool_result["current_delta_type"],
-        },
-    )
-
-    post_tool_events = post_tool_result["response"]
-    assert not any(ev["type"] == "response.created" for ev in post_tool_events)
-    assert post_tool_result["current_response_id"] == tool_response_id
 
 
 def test_gemini_empty_tool_call_does_not_crash_websocket():
@@ -1150,168 +1087,8 @@ def test_gemini_empty_tool_call_with_sibling_usage_metadata_does_not_crash():
     assert result["current_output_item_id"] == "item_existing"
 
 
-def test_gemini_tool_call_usage_is_carried_to_the_turn_response_done():
-    """A ``toolCall`` frame with a sibling ``usageMetadata`` must propagate the
-    real token counts onto the emitted ``response.done`` so spend/budget
-    accounting records tokens consumed by the tool-call turn — otherwise an
-    authenticated client can repeatedly drive tool calls with zero spend."""
-    config = GeminiRealtimeConfig()
-    logging_obj = MagicMock()
-    logging_obj.litellm_trace_id = "trace_tool_call_usage"
-
-    result = config.transform_realtime_response(
-        json.dumps(
-            {
-                "toolCall": {
-                    "functionCalls": [
-                        {
-                            "id": "call_usage",
-                            "name": "get_weather",
-                            "args": {"location": "NYC"},
-                        }
-                    ]
-                },
-                "usageMetadata": {
-                    "promptTokenCount": 17,
-                    "responseTokenCount": 4,
-                    "totalTokenCount": 21,
-                    "promptTokensDetails": [
-                        {"modality": "TEXT", "tokenCount": 17},
-                    ],
-                    "responseTokensDetails": [
-                        {"modality": "TEXT", "tokenCount": 4},
-                    ],
-                },
-            }
-        ),
-        "gemini-2.5-flash",
-        logging_obj,
-        realtime_response_transform_input={
-            "session_configuration_request": None,
-            "current_output_item_id": None,
-            "current_response_id": None,
-            "current_conversation_id": None,
-            "current_delta_chunks": [],
-            "current_item_chunks": [],
-            "current_delta_type": None,
-        },
-    )
-
-    # Le toolCall n'émet plus de response.done : les tokens sont mis de côté et
-    # portés par le response.done du turnComplete qui clôt le tour.
-    assert not any(ev.get("type") == "response.done" for ev in result["response"])
-    # La réponse parlée qui suit l'appel d'outil, puis la fin de tour.
-    answer_result = config.transform_realtime_response(
-        json.dumps({"serverContent": {"modelTurn": {"parts": [{"text": "It is sunny."}]}}}),
-        "gemini-2.5-flash",
-        logging_obj,
-        realtime_response_transform_input={
-            "session_configuration_request": None,
-            "current_output_item_id": result["current_output_item_id"],
-            "current_response_id": result["current_response_id"],
-            "current_conversation_id": result["current_conversation_id"],
-            "current_delta_chunks": result["current_delta_chunks"],
-            "current_item_chunks": result["current_item_chunks"],
-            "current_delta_type": result["current_delta_type"],
-        },
-    )
-    turn_complete_result = config.transform_realtime_response(
-        json.dumps({"serverContent": {"turnComplete": True}}),
-        "gemini-2.5-flash",
-        logging_obj,
-        realtime_response_transform_input={
-            "session_configuration_request": None,
-            "current_output_item_id": answer_result["current_output_item_id"],
-            "current_response_id": answer_result["current_response_id"],
-            "current_conversation_id": answer_result["current_conversation_id"],
-            "current_delta_chunks": answer_result["current_delta_chunks"],
-            "current_item_chunks": answer_result["current_item_chunks"],
-            "current_delta_type": answer_result["current_delta_type"],
-        },
-    )
-
-    response_done = next(ev for ev in turn_complete_result["response"] if ev.get("type") == "response.done")
-    usage = response_done["response"]["usage"]
-    assert usage["input_tokens"] == 17
-    assert usage["output_tokens"] == 4
-    assert usage["total_tokens"] == 21
-    assert usage["input_token_details"]["text_tokens"] == 17
-    assert usage["output_token_details"]["text_tokens"] == 4
 
 
-def test_gemini_tool_call_turn_response_done_falls_back_to_empty_usage():
-    """Without sibling ``usageMetadata`` the tool-call ``response.done`` still
-    carries a valid empty usage block so OpenAI-compatible clients (which
-    expect ``usage`` on every ``response.done``) don't break."""
-    config = GeminiRealtimeConfig()
-    logging_obj = MagicMock()
-    logging_obj.litellm_trace_id = "trace_tool_call_no_usage"
-
-    result = config.transform_realtime_response(
-        json.dumps(
-            {
-                "toolCall": {
-                    "functionCalls": [
-                        {
-                            "id": "call_no_usage",
-                            "name": "get_weather",
-                            "args": {"location": "NYC"},
-                        }
-                    ]
-                }
-            }
-        ),
-        "gemini-2.5-flash",
-        logging_obj,
-        realtime_response_transform_input={
-            "session_configuration_request": None,
-            "current_output_item_id": None,
-            "current_response_id": None,
-            "current_conversation_id": None,
-            "current_delta_chunks": [],
-            "current_item_chunks": [],
-            "current_delta_type": None,
-        },
-    )
-
-    # Le toolCall n'émet plus de response.done : les tokens sont mis de côté et
-    # portés par le response.done du turnComplete qui clôt le tour.
-    assert not any(ev.get("type") == "response.done" for ev in result["response"])
-    # La réponse parlée qui suit l'appel d'outil, puis la fin de tour.
-    answer_result = config.transform_realtime_response(
-        json.dumps({"serverContent": {"modelTurn": {"parts": [{"text": "It is sunny."}]}}}),
-        "gemini-2.5-flash",
-        logging_obj,
-        realtime_response_transform_input={
-            "session_configuration_request": None,
-            "current_output_item_id": result["current_output_item_id"],
-            "current_response_id": result["current_response_id"],
-            "current_conversation_id": result["current_conversation_id"],
-            "current_delta_chunks": result["current_delta_chunks"],
-            "current_item_chunks": result["current_item_chunks"],
-            "current_delta_type": result["current_delta_type"],
-        },
-    )
-    turn_complete_result = config.transform_realtime_response(
-        json.dumps({"serverContent": {"turnComplete": True}}),
-        "gemini-2.5-flash",
-        logging_obj,
-        realtime_response_transform_input={
-            "session_configuration_request": None,
-            "current_output_item_id": answer_result["current_output_item_id"],
-            "current_response_id": answer_result["current_response_id"],
-            "current_conversation_id": answer_result["current_conversation_id"],
-            "current_delta_chunks": answer_result["current_delta_chunks"],
-            "current_item_chunks": answer_result["current_item_chunks"],
-            "current_delta_type": answer_result["current_delta_type"],
-        },
-    )
-
-    response_done = next(ev for ev in turn_complete_result["response"] if ev.get("type") == "response.done")
-    usage = response_done["response"]["usage"]
-    assert usage["input_tokens"] == 0
-    assert usage["output_tokens"] == 0
-    assert usage["total_tokens"] == 0
 
 
 def test_gemini_function_call_output_includes_name():
@@ -1694,108 +1471,6 @@ def test_gemini_standalone_usage_metadata_does_not_crash_websocket():
     assert result["current_conversation_id"] == "conv_existing"
 
 
-def test_gemini_standalone_usage_metadata_is_attributed_to_the_tool_call_turn_response_done():
-    """A standalone ``usageMetadata`` frame emitted between turns must not
-    silently drop the consumed tokens. The next tool-call ``response.done``
-    must carry those token counts so an authenticated client cannot drive
-    tool-call turns whose token usage is recorded as zero, bypassing
-    spend/budget accounting."""
-    config = GeminiRealtimeConfig()
-    logging_obj = MagicMock()
-    logging_obj.litellm_trace_id = "trace_standalone_usage_then_tool_call"
-
-    standalone_result = config.transform_realtime_response(
-        json.dumps(
-            {
-                "usageMetadata": {
-                    "promptTokenCount": 31,
-                    "responseTokenCount": 9,
-                    "totalTokenCount": 40,
-                }
-            }
-        ),
-        "gemini-2.5-flash",
-        logging_obj,
-        realtime_response_transform_input={
-            "session_configuration_request": None,
-            "current_output_item_id": None,
-            "current_response_id": None,
-            "current_conversation_id": None,
-            "current_delta_chunks": [],
-            "current_item_chunks": [],
-            "current_delta_type": None,
-        },
-    )
-    assert standalone_result["response"] == []
-
-    tool_call_result = config.transform_realtime_response(
-        json.dumps(
-            {
-                "toolCall": {
-                    "functionCalls": [
-                        {
-                            "id": "call_buffered",
-                            "name": "get_weather",
-                            "args": {"location": "NYC"},
-                        }
-                    ]
-                }
-            }
-        ),
-        "gemini-2.5-flash",
-        logging_obj,
-        realtime_response_transform_input={
-            "session_configuration_request": None,
-            "current_output_item_id": None,
-            "current_response_id": None,
-            "current_conversation_id": None,
-            "current_delta_chunks": [],
-            "current_item_chunks": [],
-            "current_delta_type": None,
-        },
-    )
-
-    # Le toolCall ne clôt plus la réponse : les tokens restent en attente du
-    # response.done du turnComplete, qui est la vraie fin de tour.
-    assert not any(ev.get("type") == "response.done" for ev in tool_call_result["response"])
-    # La réponse parlée qui suit l'appel d'outil, puis la fin de tour.
-    answer_result = config.transform_realtime_response(
-        json.dumps({"serverContent": {"modelTurn": {"parts": [{"text": "It is sunny."}]}}}),
-        "gemini-2.5-flash",
-        logging_obj,
-        realtime_response_transform_input={
-            "session_configuration_request": None,
-            "current_output_item_id": tool_call_result["current_output_item_id"],
-            "current_response_id": tool_call_result["current_response_id"],
-            "current_conversation_id": tool_call_result["current_conversation_id"],
-            "current_delta_chunks": tool_call_result["current_delta_chunks"],
-            "current_item_chunks": tool_call_result["current_item_chunks"],
-            "current_delta_type": tool_call_result["current_delta_type"],
-        },
-    )
-    turn_complete_result = config.transform_realtime_response(
-        json.dumps({"serverContent": {"turnComplete": True}}),
-        "gemini-2.5-flash",
-        logging_obj,
-        realtime_response_transform_input={
-            "session_configuration_request": None,
-            "current_output_item_id": answer_result["current_output_item_id"],
-            "current_response_id": answer_result["current_response_id"],
-            "current_conversation_id": answer_result["current_conversation_id"],
-            "current_delta_chunks": answer_result["current_delta_chunks"],
-            "current_item_chunks": answer_result["current_item_chunks"],
-            "current_delta_type": answer_result["current_delta_type"],
-        },
-    )
-
-    response_done = next(ev for ev in turn_complete_result["response"] if ev.get("type") == "response.done")
-    usage = response_done["response"]["usage"]
-    assert usage["input_tokens"] == 31
-    assert usage["output_tokens"] == 9
-    assert usage["total_tokens"] == 40
-    # Buffer must be cleared after attribution so a subsequent tool-call
-    # turn without its own usage does not double-count the previous frame.
-    assert config._pending_usage_metadata is None
 
 
 def test_gemini_standalone_usage_metadata_is_attributed_to_next_response_done():
@@ -2083,6 +1758,300 @@ def test_gemini_post_tool_bare_turn_complete_followed_by_answer():
     )
     response_done = next(event for event in final_turn["response"] if event["type"] == "response.done")
     assert response_done["response"]["status"] == "completed"
+
+
+_AUDIO_MODEL_TURN: Final = {
+    "serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm", "data": "QUJD"}}]}}
+}
+_INTERRUPTION_USAGE: Final = {"promptTokenCount": 30, "responseTokenCount": 12, "totalTokenCount": 42}
+
+
+def _initial_audio_state() -> RealtimeResponseTransformInput:
+    return {
+        "session_configuration_request": json.dumps(
+            {"setup": {"model": "gemini-2.5-flash-native-audio", "generationConfig": {"responseModalities": ["AUDIO"]}}}
+        ),
+        "current_output_item_id": None,
+        "current_response_id": None,
+        "current_conversation_id": None,
+        "current_delta_chunks": [],
+        "current_item_chunks": [],
+        "current_delta_type": None,
+    }
+
+
+_FORK_ANNOUNCEMENTS: Final = frozenset({"input_audio_buffer.speech_started", "input_audio_buffer.committed"})
+
+
+def _events_per_frame(
+    config: GeminiRealtimeConfig,
+    frames: Sequence[Mapping[str, object]],
+    state: RealtimeResponseTransformInput | None = None,
+) -> tuple[list[OpenAIRealtimeEvents], ...]:
+    if not frames:
+        return ()
+    current_state: Final = state if state is not None else _initial_audio_state()
+    result: Final = config.transform_realtime_response(
+        json.dumps(frames[0]),
+        "gemini-2.5-flash-native-audio",
+        MagicMock(litellm_trace_id="trace_interruption"),
+        realtime_response_transform_input=current_state,
+    )
+    next_state: Final[RealtimeResponseTransformInput] = {
+        "session_configuration_request": result["session_configuration_request"],
+        "current_output_item_id": result["current_output_item_id"],
+        "current_response_id": result["current_response_id"],
+        "current_conversation_id": result["current_conversation_id"],
+        "current_delta_chunks": result["current_delta_chunks"],
+        "current_item_chunks": result["current_item_chunks"],
+        "current_delta_type": result["current_delta_type"],
+    }
+    response: Final = result["response"]
+    frame_events: Final = [
+        event
+        for event in (response if isinstance(response, list) else [response])
+        # fork-only announcements, covered by their own tests: they are not part of the upstream event lists
+        if event["type"] not in _FORK_ANNOUNCEMENTS
+    ]
+    return (frame_events, *_events_per_frame(config, frames[1:], next_state))
+
+
+def test_gemini_interruption_closes_item_incomplete_and_reports_one_cancelled_response_done() -> None:
+    opened, interrupted, turn_complete, next_turn, next_turn_complete = _events_per_frame(
+        GeminiRealtimeConfig(),
+        [
+            _AUDIO_MODEL_TURN,
+            {"serverContent": {"interrupted": True}},
+            {"serverContent": {"turnComplete": True}, "usageMetadata": _INTERRUPTION_USAGE},
+            _AUDIO_MODEL_TURN,
+            {"serverContent": {"turnComplete": True}},
+        ],
+    )
+    response_id: Final = opened[0]["response"]["id"]
+    item_id: Final = opened[1]["item"]["id"]
+
+    audio_done, part_done, item_done = interrupted
+    assert [
+        (audio_done["type"], audio_done["response_id"], audio_done["item_id"]),
+        (part_done["type"], part_done["response_id"], part_done["item_id"]),
+        (item_done["type"], item_done["response_id"], item_done["item"]["id"], item_done["item"]["status"]),
+    ] == [
+        ("response.output_audio.done", response_id, item_id),
+        ("response.content_part.done", response_id, item_id),
+        ("response.output_item.done", response_id, item_id, "incomplete"),
+    ], interrupted
+
+    assert [event["type"] for event in turn_complete] == ["response.done"], turn_complete
+    done: Final = turn_complete[0]["response"]
+    assert (done["id"], done["status"], done["status_details"]) == (
+        response_id,
+        "cancelled",
+        {"type": "cancelled", "reason": "turn_detected"},
+    ), done
+    usage: Final = done["usage"]
+    assert (usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]) == (30, 12, 42), usage
+
+    next_done: Final = next_turn_complete[-1]["response"]
+    assert next_turn[0]["response"]["id"] != response_id
+    assert (next_done["status"], next_done["status_details"]) == ("completed", None), next_done
+
+
+def test_gemini_interruption_and_turn_complete_in_one_frame_reports_cancelled() -> None:
+    opened, closing = _events_per_frame(
+        GeminiRealtimeConfig(),
+        [
+            _AUDIO_MODEL_TURN,
+            {"serverContent": {"interrupted": True, "turnComplete": True}, "usageMetadata": _INTERRUPTION_USAGE},
+        ],
+    )
+
+    assert [event["type"] for event in closing] == [
+        "response.output_audio.done",
+        "response.content_part.done",
+        "response.output_item.done",
+        "response.done",
+    ], closing
+    assert closing[2]["item"]["status"] == "incomplete"
+    done: Final = closing[3]["response"]
+    assert (done["id"], done["status"], done["status_details"], done["usage"]["total_tokens"]) == (
+        opened[0]["response"]["id"],
+        "cancelled",
+        {"type": "cancelled", "reason": "turn_detected"},
+        42,
+    ), done
+
+
+def test_gemini_interruption_after_generation_complete_does_not_close_the_item_twice() -> None:
+    _, generation_complete, interrupted, turn_complete = _events_per_frame(
+        GeminiRealtimeConfig(),
+        [
+            _AUDIO_MODEL_TURN,
+            {"serverContent": {"generationComplete": True}},
+            {"serverContent": {"interrupted": True}},
+            {"serverContent": {"turnComplete": True}},
+        ],
+    )
+
+    assert generation_complete[-1]["item"]["status"] == "completed", generation_complete
+    assert interrupted == []
+    statuses: Final = [(event["type"], event["response"]["status"]) for event in turn_complete]
+    assert statuses == [("response.done", "cancelled")], turn_complete
+
+
+def test_gemini_usage_on_the_interrupted_frame_is_billed_on_the_cancelled_response_done() -> None:
+    _, _, turn_complete = _events_per_frame(
+        GeminiRealtimeConfig(),
+        [
+            _AUDIO_MODEL_TURN,
+            {"serverContent": {"interrupted": True}, "usageMetadata": _INTERRUPTION_USAGE},
+            {"serverContent": {"turnComplete": True}},
+        ],
+    )
+
+    done: Final = turn_complete[-1]["response"]
+    assert (done["status"], done["usage"]["total_tokens"]) == ("cancelled", 42), done
+
+
+def test_gemini_repeated_interruption_closes_the_item_once() -> None:
+    _, first, second, turn_complete = _events_per_frame(
+        GeminiRealtimeConfig(),
+        [
+            _AUDIO_MODEL_TURN,
+            {"serverContent": {"interrupted": True}},
+            {"serverContent": {"interrupted": True}},
+            {"serverContent": {"turnComplete": True}},
+        ],
+    )
+
+    assert [event["type"] for event in first] == [
+        "response.output_audio.done",
+        "response.content_part.done",
+        "response.output_item.done",
+    ], first
+    assert second == []
+    statuses: Final = [(event["type"], event["response"]["status"]) for event in turn_complete]
+    assert statuses == [("response.done", "cancelled")], turn_complete
+
+
+_TRANSCRIPT_TURN: Final = {"serverContent": {"outputTranscription": {"text": "Once upon"}}}
+
+
+def test_gemini_interruption_before_audio_closes_a_transcript_first_item() -> None:
+    opened, interrupted, turn_complete = _events_per_frame(
+        GeminiRealtimeConfig(),
+        [
+            _TRANSCRIPT_TURN,
+            {"serverContent": {"interrupted": True}},
+            {"serverContent": {"turnComplete": True}, "usageMetadata": _INTERRUPTION_USAGE},
+        ],
+    )
+    item_id: Final = opened[1]["item"]["id"]
+
+    closes: Final = [(event["type"], event.get("item_id") or event["item"]["id"]) for event in interrupted]
+    assert closes == [
+        ("response.output_audio.done", item_id),
+        ("response.content_part.done", item_id),
+        ("response.output_item.done", item_id),
+    ], interrupted
+    assert interrupted[2]["item"]["status"] == "incomplete", interrupted[2]
+    statuses: Final = [(event["type"], event["response"]["status"]) for event in turn_complete]
+    assert statuses == [("response.done", "cancelled")], turn_complete
+
+
+def test_gemini_transcript_first_turn_closes_its_item_on_generation_complete() -> None:
+    opened, generation_complete, turn_complete = _events_per_frame(
+        GeminiRealtimeConfig(),
+        [_TRANSCRIPT_TURN, {"serverContent": {"generationComplete": True}}, {"serverContent": {"turnComplete": True}}],
+    )
+
+    item_done: Final = generation_complete[-1]
+    assert (item_done["type"], item_done["item"]["id"], item_done["item"]["status"]) == (
+        "response.output_item.done",
+        opened[1]["item"]["id"],
+        "completed",
+    ), generation_complete
+    statuses: Final = [(event["type"], event["response"]["status"]) for event in turn_complete]
+    assert statuses == [("response.done", "completed")], turn_complete
+
+
+@pytest.mark.parametrize(
+    "opening_frame",
+    [_AUDIO_MODEL_TURN, _TRANSCRIPT_TURN],
+    ids=["audio-first", "transcript-first"],
+)
+def test_gemini_generation_and_turn_complete_in_one_frame_close_the_item_and_the_response(
+    opening_frame: Mapping[str, object],
+) -> None:
+    opened, closing = _events_per_frame(
+        GeminiRealtimeConfig(),
+        [
+            opening_frame,
+            {"serverContent": {"generationComplete": True, "turnComplete": True}, "usageMetadata": _INTERRUPTION_USAGE},
+        ],
+    )
+    response_id: Final = opened[0]["response"]["id"]
+    item_id: Final = opened[1]["item"]["id"]
+
+    audio_done, part_done, item_done, response_done = closing
+    assert [
+        (audio_done["type"], audio_done["item_id"]),
+        (part_done["type"], part_done["item_id"]),
+        (item_done["type"], item_done["item"]["id"], item_done["item"]["status"]),
+        (response_done["type"], response_done["response"]["id"], response_done["response"]["status"]),
+    ] == [
+        ("response.output_audio.done", item_id),
+        ("response.content_part.done", item_id),
+        ("response.output_item.done", item_id, "completed"),
+        ("response.done", response_id, "completed"),
+    ], closing
+    assert response_done["response"]["usage"]["total_tokens"] == 42, response_done
+
+
+def test_gemini_session_close_returns_the_interrupted_response_with_its_buffered_usage_once() -> None:
+    config: Final = GeminiRealtimeConfig()
+    opened, _ = _events_per_frame(
+        config,
+        [_AUDIO_MODEL_TURN, {"serverContent": {"interrupted": True}, "usageMetadata": _INTERRUPTION_USAGE}],
+    )
+
+    flushed: Final = config.unbilled_response_on_session_close("gemini-2.5-flash-native-audio")
+
+    assert flushed is not None
+    response: Final = flushed["response"]
+    assert (response["id"], response["status"], response["status_details"], response["usage"]["total_tokens"]) == (
+        opened[0]["response"]["id"],
+        "cancelled",
+        {"type": "cancelled", "reason": "turn_detected"},
+        42,
+    ), flushed
+    assert config.unbilled_response_on_session_close("gemini-2.5-flash-native-audio") is None
+
+
+def test_gemini_session_close_returns_nothing_once_the_turn_already_billed() -> None:
+    config: Final = GeminiRealtimeConfig()
+    _events_per_frame(
+        config,
+        [
+            _AUDIO_MODEL_TURN,
+            {"serverContent": {"interrupted": True}},
+            {"serverContent": {"turnComplete": True}, "usageMetadata": _INTERRUPTION_USAGE},
+        ],
+    )
+
+    assert config.unbilled_response_on_session_close("gemini-2.5-flash-native-audio") is None
+
+
+def test_gemini_session_close_leaves_usage_buffered_outside_an_interruption_unflushed() -> None:
+    config: Final = GeminiRealtimeConfig()
+    _events_per_frame(config, [{"usageMetadata": _INTERRUPTION_USAGE}])
+
+    assert config.unbilled_response_on_session_close("gemini-2.5-flash-native-audio") is None
+
+
+def test_gemini_interruption_with_no_open_response_emits_nothing() -> None:
+    (interrupted,) = _events_per_frame(GeminiRealtimeConfig(), [{"serverContent": {"interrupted": True}}])
+
+    assert interrupted == []
 
 
 @pytest.fixture(autouse=False)
@@ -2653,6 +2622,514 @@ def test_gemini_realtime_response_done_reports_no_grounding_when_none_ran():
     assert input_details.get("google_maps_grounding_requests") is None
 
 
+def _transform_input(**overrides: object) -> RealtimeResponseTransformInput:
+    base: Final[dict[str, object]] = {
+        "session_configuration_request": json.dumps(
+            {"setup": {"model": "gemini-3.8-live", "generationConfig": {"responseModalities": ["VIDEO"]}}}
+        ),
+        "current_output_item_id": None,
+        "current_response_id": None,
+        "current_conversation_id": None,
+        "current_delta_chunks": [],
+        "current_item_chunks": [],
+        "current_delta_type": None,
+    }
+    return cast(RealtimeResponseTransformInput, {**base, **overrides})
+
+
+_AVATAR_SESSION: Final = {"output_modalities": ["video"], "avatar": "Ben", "avatar_video_bitrate_bps": 1_500_000}
+
+
+def test_ai_studio_rejects_avatar_because_only_vertex_serves_it() -> None:
+    rejection: Final = GeminiRealtimeConfig().setup_session_update_rejection(
+        "gemini-3.8-live", _AVATAR_SESSION, setup_sent=False
+    )
+    assert rejection is not None
+    assert (rejection.code, rejection.param) == ("invalid_value", "session.avatar")
+    assert "vertex_ai/" in rejection.message
+
+
+def test_ai_studio_drops_avatar_and_video_under_drop_params() -> None:
+    config: Final = GeminiRealtimeConfig(drop_params=True)
+    assert config.setup_session_update_rejection("gemini-3.8-live", _AVATAR_SESSION, setup_sent=False) is None
+    messages: Final = config.transform_realtime_request(
+        json.dumps({"type": "session.update", "session": _AVATAR_SESSION}),
+        "gemini-3.8-live",
+        session_configuration_request=None,
+    )
+    setup: Final = json.loads(messages[0])["setup"]
+    assert "avatarConfig" not in setup
+    assert setup["generationConfig"]["responseModalities"] == ["AUDIO"]
+
+
+def test_gemini_session_update_without_avatar_has_no_avatar_config() -> None:
+    config: Final = GeminiRealtimeConfig()
+    messages: Final = config.transform_realtime_request(
+        json.dumps({"type": "session.update", "session": {"modalities": ["audio"]}}),
+        "gemini-3.8-live",
+        session_configuration_request=None,
+    )
+    assert "avatarConfig" not in json.loads(messages[0])["setup"]
+
+
+def test_gemini_video_inline_data_becomes_output_video_delta() -> None:
+    """A model turn carrying [video/mp4, audio/pcm] parts -> one output_video.delta
+    with the mp4 bytes and one output_audio.delta with ONLY the pcm bytes."""
+    config: Final = GeminiRealtimeConfig()
+    frame: Final = {
+        "serverContent": {
+            "modelTurn": {
+                "parts": [
+                    {"inlineData": {"mimeType": "video/mp4", "data": "bXA0"}},
+                    {"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "cGNt"}},
+                ]
+            }
+        }
+    }
+    result: Final = config.transform_realtime_response(
+        json.dumps(frame), "gemini-3.8-live", MagicMock(), realtime_response_transform_input=_transform_input()
+    )
+    events: Final = result["response"]
+    video: Final = [e for e in events if e["type"] == "response.output_video.delta"]
+    audio: Final = [e for e in events if e["type"] == "response.output_audio.delta"]
+    assert len(video) == 1 and len(audio) == 1
+    assert video[0]["delta"] == "bXA0"
+    assert video[0]["mime_type"] == "video/mp4"
+    assert video[0]["item_id"] == audio[0]["item_id"] == result["current_output_item_id"]
+    assert video[0]["response_id"] == result["current_response_id"]
+    assert audio[0]["delta"] == "cGNt"
+    # One response.created preamble, as for any first delta.
+    assert sum(1 for e in events if e["type"] == "response.created") == 1
+
+
+def test_gemini_video_only_frame_emits_no_audio_delta() -> None:
+    config: Final = GeminiRealtimeConfig()
+    frame: Final = {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "video/mp4", "data": "bXA0"}}]}}}
+    result: Final = config.transform_realtime_response(
+        json.dumps(frame),
+        "gemini-3.8-live",
+        MagicMock(),
+        realtime_response_transform_input=_transform_input(
+            current_output_item_id="item_1", current_response_id="resp_1", current_delta_type="audio"
+        ),
+    )
+    types: Final = [e["type"] for e in result["response"]]
+    assert types == ["response.output_video.delta"], types
+    # The response stays open and bound to the same item: the audio/item done
+    # events close it later, exactly as for an audio-only turn.
+    assert result["current_output_item_id"] == "item_1"
+    assert result["current_response_id"] == "resp_1"
+
+
+def test_gemini_video_output_tokens_survive_response_done() -> None:
+    config: Final = GeminiRealtimeConfig()
+    frame: Final = {
+        "serverContent": {"turnComplete": True},
+        "usageMetadata": {
+            "candidatesTokenCount": 50,
+            "candidatesTokensDetails": [
+                {"modality": "VIDEO", "tokenCount": 42},
+                {"modality": "AUDIO", "tokenCount": 8},
+            ],
+        },
+    }
+    result: Final = config.transform_realtime_response(
+        json.dumps(frame),
+        "gemini-3.8-live",
+        MagicMock(),
+        realtime_response_transform_input=_transform_input(
+            current_output_item_id="item_1", current_response_id="resp_1", current_delta_type="audio"
+        ),
+    )
+    done: Final = [e for e in result["response"] if e["type"] == "response.done"]
+    assert len(done) == 1
+    otd: Final = done[0]["response"]["usage"]["output_token_details"]
+    assert otd["audio_tokens"] == 8
+    assert otd["video_tokens"] == 42
+
+
+def test_gemini_video_only_frame_never_opens_a_response() -> None:
+    """Avatar video flows continuously, outside any turn: a video-only frame opens no
+    response and leaves the delta state untouched; the transcript opens the spoken turn."""
+    config: Final = GeminiRealtimeConfig()
+    frame: Final = {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "video/mp4", "data": "bXA0"}}]}}}
+    result: Final = config.transform_realtime_response(
+        json.dumps(frame), "gemini-3.8-live", MagicMock(), realtime_response_transform_input=_transform_input()
+    )
+    types: Final = [e["type"] for e in result["response"]]
+    assert types == ["response.output_video.delta"], types
+    assert result["response"][0]["response_id"] is None
+    assert result["current_response_id"] is None
+    assert result["current_output_item_id"] is None
+    assert result["current_delta_type"] is None
+
+
+def test_gemini_transcript_opened_response_is_closed_by_generation_complete() -> None:
+    """With avatar video no audio part ever arrives: the spoken turn is opened by its
+    transcript and generationComplete must still close the item (audio.done + item.done)."""
+    config: Final = GeminiRealtimeConfig()
+    state: Final = _transform_input()
+    first: Final = config.transform_realtime_response(
+        json.dumps({"serverContent": {"outputTranscription": {"text": "Bonjour, je "}}}),
+        "gemini-3.8-live",
+        MagicMock(),
+        realtime_response_transform_input=state,
+    )
+    assert [e["type"] for e in first["response"]][0] == "response.created"
+    assert first["current_delta_type"] == "audio"
+    state: Final = _transform_input(
+        current_output_item_id=first["current_output_item_id"],
+        current_response_id=first["current_response_id"],
+        current_conversation_id=first["current_conversation_id"],
+        current_delta_type=first["current_delta_type"],
+    )
+    done: Final = config.transform_realtime_response(
+        json.dumps({"serverContent": {"generationComplete": True}}),
+        "gemini-3.8-live",
+        MagicMock(),
+        realtime_response_transform_input=state,
+    )
+    types: Final = [e["type"] for e in done["response"]]
+    assert "response.output_audio.done" in types and "response.output_item.done" in types, types
+    item_done: Final = next(e for e in done["response"] if e["type"] == "response.output_item.done")
+    assert item_done["item"]["id"] == first["current_output_item_id"]
+
+
+def test_gemini_tool_call_keeps_response_open_for_post_tool_model_turn():
+    """La parole qui suit un appel d'outil appartient à la MÊME réponse : pas de
+    nouveau response.created, et l'identifiant de réponse ne bouge pas."""
+    config = GeminiRealtimeConfig()
+    logging_obj = MagicMock()
+    logging_obj.litellm_trace_id = "trace_123"
+
+    session_configuration_request = json.dumps(
+        {
+            "setup": {
+                "model": "gemini-1.5-flash",
+                "generationConfig": {"responseModalities": ["TEXT"]},
+            }
+        }
+    )
+
+    tool_result = config.transform_realtime_response(
+        json.dumps(
+            {
+                "toolCall": {
+                    "functionCalls": [
+                        {
+                            "id": "call_123",
+                            "name": "get_weather",
+                            "args": {"location": "San Francisco"},
+                        }
+                    ]
+                }
+            }
+        ),
+        "gemini-2.5-flash",
+        logging_obj,
+        realtime_response_transform_input={
+            "session_configuration_request": session_configuration_request,
+            "current_output_item_id": None,
+            "current_response_id": None,
+            "current_conversation_id": None,
+            "current_delta_chunks": [],
+            "current_item_chunks": [],
+            "current_delta_type": None,
+        },
+    )
+
+    tool_response_id = tool_result["response"][0]["response"]["id"]
+    assert tool_result["current_output_item_id"] is None
+    assert tool_result["current_response_id"] == tool_response_id
+
+    post_tool_result = config.transform_realtime_response(
+        json.dumps({"serverContent": {"modelTurn": {"parts": [{"text": "The weather is sunny."}]}}}),
+        "gemini-2.5-flash",
+        logging_obj,
+        realtime_response_transform_input={
+            "session_configuration_request": session_configuration_request,
+            "current_output_item_id": tool_result["current_output_item_id"],
+            "current_response_id": tool_result["current_response_id"],
+            "current_conversation_id": tool_result["current_conversation_id"],
+            "current_delta_chunks": tool_result["current_delta_chunks"],
+            "current_item_chunks": tool_result["current_item_chunks"],
+            "current_delta_type": tool_result["current_delta_type"],
+        },
+    )
+
+    post_tool_events = post_tool_result["response"]
+    assert not any(ev["type"] == "response.created" for ev in post_tool_events)
+    assert post_tool_result["current_response_id"] == tool_response_id
+
+
+def test_gemini_tool_call_usage_is_carried_to_the_turn_response_done():
+    """A ``toolCall`` frame with a sibling ``usageMetadata`` must propagate the
+    real token counts onto the emitted ``response.done`` so spend/budget
+    accounting records tokens consumed by the tool-call turn — otherwise an
+    authenticated client can repeatedly drive tool calls with zero spend."""
+    config = GeminiRealtimeConfig()
+    logging_obj = MagicMock()
+    logging_obj.litellm_trace_id = "trace_tool_call_usage"
+
+    result = config.transform_realtime_response(
+        json.dumps(
+            {
+                "toolCall": {
+                    "functionCalls": [
+                        {
+                            "id": "call_usage",
+                            "name": "get_weather",
+                            "args": {"location": "NYC"},
+                        }
+                    ]
+                },
+                "usageMetadata": {
+                    "promptTokenCount": 17,
+                    "responseTokenCount": 4,
+                    "totalTokenCount": 21,
+                    "promptTokensDetails": [
+                        {"modality": "TEXT", "tokenCount": 17},
+                    ],
+                    "responseTokensDetails": [
+                        {"modality": "TEXT", "tokenCount": 4},
+                    ],
+                },
+            }
+        ),
+        "gemini-2.5-flash",
+        logging_obj,
+        realtime_response_transform_input={
+            "session_configuration_request": None,
+            "current_output_item_id": None,
+            "current_response_id": None,
+            "current_conversation_id": None,
+            "current_delta_chunks": [],
+            "current_item_chunks": [],
+            "current_delta_type": None,
+        },
+    )
+
+    # Le toolCall n'émet plus de response.done : les tokens sont mis de côté et
+    # portés par le response.done du turnComplete qui clôt le tour.
+    assert not any(ev.get("type") == "response.done" for ev in result["response"])
+    # La réponse parlée qui suit l'appel d'outil, puis la fin de tour.
+    answer_result = config.transform_realtime_response(
+        json.dumps({"serverContent": {"modelTurn": {"parts": [{"text": "It is sunny."}]}}}),
+        "gemini-2.5-flash",
+        logging_obj,
+        realtime_response_transform_input={
+            "session_configuration_request": None,
+            "current_output_item_id": result["current_output_item_id"],
+            "current_response_id": result["current_response_id"],
+            "current_conversation_id": result["current_conversation_id"],
+            "current_delta_chunks": result["current_delta_chunks"],
+            "current_item_chunks": result["current_item_chunks"],
+            "current_delta_type": result["current_delta_type"],
+        },
+    )
+    turn_complete_result = config.transform_realtime_response(
+        json.dumps({"serverContent": {"turnComplete": True}}),
+        "gemini-2.5-flash",
+        logging_obj,
+        realtime_response_transform_input={
+            "session_configuration_request": None,
+            "current_output_item_id": answer_result["current_output_item_id"],
+            "current_response_id": answer_result["current_response_id"],
+            "current_conversation_id": answer_result["current_conversation_id"],
+            "current_delta_chunks": answer_result["current_delta_chunks"],
+            "current_item_chunks": answer_result["current_item_chunks"],
+            "current_delta_type": answer_result["current_delta_type"],
+        },
+    )
+
+    response_done = next(ev for ev in turn_complete_result["response"] if ev.get("type") == "response.done")
+    usage = response_done["response"]["usage"]
+    assert usage["input_tokens"] == 17
+    assert usage["output_tokens"] == 4
+    assert usage["total_tokens"] == 21
+    assert usage["input_token_details"]["text_tokens"] == 17
+    assert usage["output_token_details"]["text_tokens"] == 4
+
+
+def test_gemini_tool_call_turn_response_done_falls_back_to_empty_usage():
+    """Without sibling ``usageMetadata`` the tool-call ``response.done`` still
+    carries a valid empty usage block so OpenAI-compatible clients (which
+    expect ``usage`` on every ``response.done``) don't break."""
+    config = GeminiRealtimeConfig()
+    logging_obj = MagicMock()
+    logging_obj.litellm_trace_id = "trace_tool_call_no_usage"
+
+    result = config.transform_realtime_response(
+        json.dumps(
+            {
+                "toolCall": {
+                    "functionCalls": [
+                        {
+                            "id": "call_no_usage",
+                            "name": "get_weather",
+                            "args": {"location": "NYC"},
+                        }
+                    ]
+                }
+            }
+        ),
+        "gemini-2.5-flash",
+        logging_obj,
+        realtime_response_transform_input={
+            "session_configuration_request": None,
+            "current_output_item_id": None,
+            "current_response_id": None,
+            "current_conversation_id": None,
+            "current_delta_chunks": [],
+            "current_item_chunks": [],
+            "current_delta_type": None,
+        },
+    )
+
+    # Le toolCall n'émet plus de response.done : les tokens sont mis de côté et
+    # portés par le response.done du turnComplete qui clôt le tour.
+    assert not any(ev.get("type") == "response.done" for ev in result["response"])
+    # La réponse parlée qui suit l'appel d'outil, puis la fin de tour.
+    answer_result = config.transform_realtime_response(
+        json.dumps({"serverContent": {"modelTurn": {"parts": [{"text": "It is sunny."}]}}}),
+        "gemini-2.5-flash",
+        logging_obj,
+        realtime_response_transform_input={
+            "session_configuration_request": None,
+            "current_output_item_id": result["current_output_item_id"],
+            "current_response_id": result["current_response_id"],
+            "current_conversation_id": result["current_conversation_id"],
+            "current_delta_chunks": result["current_delta_chunks"],
+            "current_item_chunks": result["current_item_chunks"],
+            "current_delta_type": result["current_delta_type"],
+        },
+    )
+    turn_complete_result = config.transform_realtime_response(
+        json.dumps({"serverContent": {"turnComplete": True}}),
+        "gemini-2.5-flash",
+        logging_obj,
+        realtime_response_transform_input={
+            "session_configuration_request": None,
+            "current_output_item_id": answer_result["current_output_item_id"],
+            "current_response_id": answer_result["current_response_id"],
+            "current_conversation_id": answer_result["current_conversation_id"],
+            "current_delta_chunks": answer_result["current_delta_chunks"],
+            "current_item_chunks": answer_result["current_item_chunks"],
+            "current_delta_type": answer_result["current_delta_type"],
+        },
+    )
+
+    response_done = next(ev for ev in turn_complete_result["response"] if ev.get("type") == "response.done")
+    usage = response_done["response"]["usage"]
+    assert usage["input_tokens"] == 0
+    assert usage["output_tokens"] == 0
+    assert usage["total_tokens"] == 0
+
+
+def test_gemini_standalone_usage_metadata_is_attributed_to_the_tool_call_turn_response_done():
+    """A standalone ``usageMetadata`` frame emitted between turns must not
+    silently drop the consumed tokens. The next tool-call ``response.done``
+    must carry those token counts so an authenticated client cannot drive
+    tool-call turns whose token usage is recorded as zero, bypassing
+    spend/budget accounting."""
+    config = GeminiRealtimeConfig()
+    logging_obj = MagicMock()
+    logging_obj.litellm_trace_id = "trace_standalone_usage_then_tool_call"
+
+    standalone_result = config.transform_realtime_response(
+        json.dumps(
+            {
+                "usageMetadata": {
+                    "promptTokenCount": 31,
+                    "responseTokenCount": 9,
+                    "totalTokenCount": 40,
+                }
+            }
+        ),
+        "gemini-2.5-flash",
+        logging_obj,
+        realtime_response_transform_input={
+            "session_configuration_request": None,
+            "current_output_item_id": None,
+            "current_response_id": None,
+            "current_conversation_id": None,
+            "current_delta_chunks": [],
+            "current_item_chunks": [],
+            "current_delta_type": None,
+        },
+    )
+    assert standalone_result["response"] == []
+
+    tool_call_result = config.transform_realtime_response(
+        json.dumps(
+            {
+                "toolCall": {
+                    "functionCalls": [
+                        {
+                            "id": "call_buffered",
+                            "name": "get_weather",
+                            "args": {"location": "NYC"},
+                        }
+                    ]
+                }
+            }
+        ),
+        "gemini-2.5-flash",
+        logging_obj,
+        realtime_response_transform_input={
+            "session_configuration_request": None,
+            "current_output_item_id": None,
+            "current_response_id": None,
+            "current_conversation_id": None,
+            "current_delta_chunks": [],
+            "current_item_chunks": [],
+            "current_delta_type": None,
+        },
+    )
+
+    # Le toolCall ne clôt plus la réponse : les tokens restent en attente du
+    # response.done du turnComplete, qui est la vraie fin de tour.
+    assert not any(ev.get("type") == "response.done" for ev in tool_call_result["response"])
+    # La réponse parlée qui suit l'appel d'outil, puis la fin de tour.
+    answer_result = config.transform_realtime_response(
+        json.dumps({"serverContent": {"modelTurn": {"parts": [{"text": "It is sunny."}]}}}),
+        "gemini-2.5-flash",
+        logging_obj,
+        realtime_response_transform_input={
+            "session_configuration_request": None,
+            "current_output_item_id": tool_call_result["current_output_item_id"],
+            "current_response_id": tool_call_result["current_response_id"],
+            "current_conversation_id": tool_call_result["current_conversation_id"],
+            "current_delta_chunks": tool_call_result["current_delta_chunks"],
+            "current_item_chunks": tool_call_result["current_item_chunks"],
+            "current_delta_type": tool_call_result["current_delta_type"],
+        },
+    )
+    turn_complete_result = config.transform_realtime_response(
+        json.dumps({"serverContent": {"turnComplete": True}}),
+        "gemini-2.5-flash",
+        logging_obj,
+        realtime_response_transform_input={
+            "session_configuration_request": None,
+            "current_output_item_id": answer_result["current_output_item_id"],
+            "current_response_id": answer_result["current_response_id"],
+            "current_conversation_id": answer_result["current_conversation_id"],
+            "current_delta_chunks": answer_result["current_delta_chunks"],
+            "current_item_chunks": answer_result["current_item_chunks"],
+            "current_delta_type": answer_result["current_delta_type"],
+        },
+    )
+
+    response_done = next(ev for ev in turn_complete_result["response"] if ev.get("type") == "response.done")
+    usage = response_done["response"]["usage"]
+    assert usage["input_tokens"] == 31
+    assert usage["output_tokens"] == 9
+    assert usage["total_tokens"] == 40
+    # Buffer must be cleared after attribution so a subsequent tool-call
+    # turn without its own usage does not double-count the previous frame.
+    assert config._pending_usage_metadata is None
+
+
 def test_gemini_maps_the_two_vad_sensitivities():
     """start_of_speech_sensitivity / end_of_speech_sensitivity reach Gemini's
     automaticActivityDetection; values outside the enums are not forwarded."""
@@ -2678,10 +3155,10 @@ def test_gemini_maps_the_two_vad_sensitivities():
 def test_gemini_interrupted_emits_speech_started_before_response_done():
     """serverContent.interrupted is the user talking over the model: the client
     needs input_audio_buffer.speech_started to flush its playback, then the
-    response.done that already closed the response."""
+    (cancelled) response.done that closes the response on the same frame's turnComplete."""
     config = GeminiRealtimeConfig()
     result = config.transform_realtime_response(
-        json.dumps({"serverContent": {"interrupted": True}}),
+        json.dumps({"serverContent": {"interrupted": True, "turnComplete": True}}),
         "gemini-3.8-live",
         MagicMock(),
         realtime_response_transform_input={
@@ -2724,20 +3201,6 @@ def test_gemini_output_language_is_kept_without_a_voice():
 def test_gemini_output_language_is_kept_when_an_openai_voice_is_dropped():
     speech_config = _speech_config_for({"audio": {"output": {"voice": "marin", "language": "fr-FR"}}})
     assert speech_config == {"languageCode": "fr-FR"}
-
-
-def _transform_input(**overrides: object) -> dict:
-    base = {
-        "session_configuration_request": None,
-        "current_output_item_id": None,
-        "current_response_id": None,
-        "current_conversation_id": None,
-        "current_delta_chunks": [],
-        "current_item_chunks": [],
-        "current_delta_type": None,
-    }
-    base.update(overrides)
-    return base
 
 
 def _client_frames(config: GeminiRealtimeConfig, *events: dict) -> list[dict]:
@@ -2857,190 +3320,6 @@ def test_gemini_response_done_lists_the_output_items_of_the_turn():
     assert done["response"]["output"][0]["type"] == "message"
     # consumed: the next turn starts empty
     assert config._pending_output_items == ()
-
-
-def _video_transform_input(**overrides: object) -> dict:
-    base: Final[dict[str, object]] = {
-        "session_configuration_request": json.dumps(
-            {"setup": {"model": "gemini-3.8-live", "generationConfig": {"responseModalities": ["VIDEO"]}}}
-        ),
-        "current_output_item_id": None,
-        "current_response_id": None,
-        "current_conversation_id": None,
-        "current_delta_chunks": [],
-        "current_item_chunks": [],
-        "current_delta_type": None,
-    }
-    return {**base, **overrides}
-
-
-@pytest.mark.parametrize("audio_only", [False, True])
-def test_gemini_avatar_session_update_emits_video_modality_and_avatar_config(
-    monkeypatch: pytest.MonkeyPatch, audio_only: bool
-):
-    """`avatar` + output_modalities ["video"] -> VIDEO modality + avatarConfig, even
-    when the cost map flags the model audio-only (coercion must leave VIDEO alone)."""
-    if audio_only:
-        monkeypatch.setattr(
-            litellm, "model_cost", {"gemini-3.8-live": {"mode": "realtime", "gemini_audio_only_live": True}}
-        )
-    config = GeminiRealtimeConfig()
-    session_update = {
-        "type": "session.update",
-        "session": {"output_modalities": ["video"], "avatar": "Ben", "instructions": "Sois bref."},
-    }
-    messages = config.transform_realtime_request(
-        json.dumps(session_update), "gemini-3.8-live", session_configuration_request=None
-    )
-    setup = json.loads(messages[0])["setup"]
-    assert setup["generationConfig"]["responseModalities"] == ["VIDEO"]
-    assert setup["avatarConfig"] == {"avatarName": "Ben"}
-
-
-def test_gemini_session_update_without_avatar_has_no_avatar_config():
-    config = GeminiRealtimeConfig()
-    messages = config.transform_realtime_request(
-        json.dumps({"type": "session.update", "session": {"modalities": ["audio"]}}),
-        "gemini-3.8-live",
-        session_configuration_request=None,
-    )
-    assert "avatarConfig" not in json.loads(messages[0])["setup"]
-
-
-def test_gemini_video_inline_data_becomes_output_video_delta():
-    """A model turn carrying [video/mp4, audio/pcm] parts -> one output_video.delta
-    with the mp4 bytes and one output_audio.delta with ONLY the pcm bytes."""
-    config = GeminiRealtimeConfig()
-    frame = {
-        "serverContent": {
-            "modelTurn": {
-                "parts": [
-                    {"inlineData": {"mimeType": "video/mp4", "data": "bXA0"}},
-                    {"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "cGNt"}},
-                ]
-            }
-        }
-    }
-    result = config.transform_realtime_response(
-        json.dumps(frame), "gemini-3.8-live", MagicMock(), realtime_response_transform_input=_video_transform_input()
-    )
-    events = result["response"]
-    video = [e for e in events if e["type"] == "response.output_video.delta"]
-    audio = [e for e in events if e["type"] == "response.output_audio.delta"]
-    assert len(video) == 1 and len(audio) == 1
-    assert video[0]["delta"] == "bXA0"
-    assert video[0]["mime_type"] == "video/mp4"
-    assert video[0]["item_id"] == audio[0]["item_id"] == result["current_output_item_id"]
-    assert video[0]["response_id"] == result["current_response_id"]
-    assert audio[0]["delta"] == "cGNt"
-    # One response.created preamble, as for any first delta.
-    assert sum(1 for e in events if e["type"] == "response.created") == 1
-
-
-def test_gemini_video_only_frame_emits_no_audio_delta():
-    config = GeminiRealtimeConfig()
-    frame = {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "video/mp4", "data": "bXA0"}}]}}}
-    result = config.transform_realtime_response(
-        json.dumps(frame),
-        "gemini-3.8-live",
-        MagicMock(),
-        realtime_response_transform_input=_video_transform_input(
-            current_output_item_id="item_1", current_response_id="resp_1", current_delta_type="audio"
-        ),
-    )
-    types = [e["type"] for e in result["response"]]
-    assert types == ["response.output_video.delta"], types
-    # The response stays open and bound to the same item: the audio/item done
-    # events close it later, exactly as for an audio-only turn.
-    assert result["current_output_item_id"] == "item_1"
-    assert result["current_response_id"] == "resp_1"
-
-
-def test_gemini_video_output_tokens_survive_response_done():
-    config = GeminiRealtimeConfig()
-    frame = {
-        "serverContent": {"turnComplete": True},
-        "usageMetadata": {
-            "candidatesTokenCount": 50,
-            "candidatesTokensDetails": [
-                {"modality": "VIDEO", "tokenCount": 42},
-                {"modality": "AUDIO", "tokenCount": 8},
-            ],
-        },
-    }
-    result = config.transform_realtime_response(
-        json.dumps(frame),
-        "gemini-3.8-live",
-        MagicMock(),
-        realtime_response_transform_input=_video_transform_input(
-            current_output_item_id="item_1", current_response_id="resp_1", current_delta_type="audio"
-        ),
-    )
-    done = [e for e in result["response"] if e["type"] == "response.done"]
-    assert len(done) == 1
-    otd = done[0]["response"]["usage"]["output_token_details"]
-    assert otd["audio_tokens"] == 8
-    assert otd["video_tokens"] == 42
-
-
-def test_gemini_video_only_frame_never_opens_a_response():
-    """Avatar video flows continuously, outside any turn: a video-only frame opens no
-    response and leaves the delta state untouched; the transcript opens the spoken turn."""
-    config = GeminiRealtimeConfig()
-    frame = {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "video/mp4", "data": "bXA0"}}]}}}
-    result = config.transform_realtime_response(
-        json.dumps(frame), "gemini-3.8-live", MagicMock(), realtime_response_transform_input=_video_transform_input()
-    )
-    types = [e["type"] for e in result["response"]]
-    assert types == ["response.output_video.delta"], types
-    assert result["response"][0]["response_id"] is None
-    assert result["current_response_id"] is None
-    assert result["current_output_item_id"] is None
-    assert result["current_delta_type"] is None
-
-
-def test_gemini_avatar_video_bitrate_is_mapped():
-    """The default avatar stream is about 8 Mbit/s; the caller can cap it."""
-    config = GeminiRealtimeConfig()
-    session_update = {
-        "type": "session.update",
-        "session": {"output_modalities": ["video"], "avatar": "Ben", "avatar_video_bitrate_bps": 1_500_000},
-    }
-    messages = config.transform_realtime_request(
-        json.dumps(session_update), "gemini-3.8-live", session_configuration_request=None
-    )
-    assert json.loads(messages[0])["setup"]["avatarConfig"] == {"avatarName": "Ben", "videoBitrateBps": 1_500_000}
-
-
-def test_gemini_transcript_opened_response_is_closed_by_generation_complete():
-    """With avatar video no audio part ever arrives: the spoken turn is opened by its
-    transcript and generationComplete must still close the item (audio.done + item.done)."""
-    config = GeminiRealtimeConfig()
-    state = _video_transform_input()
-    first = config.transform_realtime_response(
-        json.dumps({"serverContent": {"outputTranscription": {"text": "Bonjour, je "}}}),
-        "gemini-3.8-live",
-        MagicMock(),
-        realtime_response_transform_input=state,
-    )
-    assert [e["type"] for e in first["response"]][0] == "response.created"
-    assert first["current_delta_type"] == "audio"
-    state = _video_transform_input(
-        current_output_item_id=first["current_output_item_id"],
-        current_response_id=first["current_response_id"],
-        current_conversation_id=first["current_conversation_id"],
-        current_delta_type=first["current_delta_type"],
-    )
-    done = config.transform_realtime_response(
-        json.dumps({"serverContent": {"generationComplete": True}}),
-        "gemini-3.8-live",
-        MagicMock(),
-        realtime_response_transform_input=state,
-    )
-    types = [e["type"] for e in done["response"]]
-    assert "response.output_audio.done" in types and "response.output_item.done" in types, types
-    item_done = next(e for e in done["response"] if e["type"] == "response.output_item.done")
-    assert item_done["item"]["id"] == first["current_output_item_id"]
 
 
 def test_gemini_input_transcription_item_is_announced_before_its_words():
