@@ -180,9 +180,11 @@ COPY --from=ui-builder /ui/out/. litellm/proxy/_experimental/out/
 RUN sed -i 's/\r$//' litellm/deploy/docker/build_admin_ui.sh && chmod +x litellm/deploy/docker/build_admin_ui.sh && ./litellm/deploy/docker/build_admin_ui.sh
 
 FROM builder-source AS builder-app-standard
-# fork-only: fat LTO + 1 codegen unit of the Rust extension is OOM-killed in an 8 GB Docker VM
+# fork-only: fat LTO + 1 codegen unit of the Rust extension is OOM-killed in an 8 GB Docker VM;
+# from 1.115 the python-bridge crate is also killed while ~10 other crates build beside it
 ENV CARGO_PROFILE_RELEASE_LTO=thin \
-    CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+    CARGO_BUILD_JOBS=4
 
 # Install project and workspace packages (fast - deps already cached)
 ARG MATURIN_PEP517_ARGS=""
