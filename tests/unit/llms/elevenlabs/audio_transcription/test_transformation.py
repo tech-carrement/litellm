@@ -731,3 +731,43 @@ class TestElevenLabsTextToSpeechTransformation:
 
         assert voice_id in url
         assert "output_format=pcm_24000" in url
+
+
+def test_transform_audio_transcription_response_keeps_multichannel_transcripts():
+    """With use_multi_channel=true ElevenLabs answers with one transcript per channel
+    (channel_index + words) and the billed audio_duration_secs; both must survive."""
+    response: Final = _transform(
+        {
+            "language_code": "fra",
+            "transcripts": [
+                {
+                    "channel_index": 0,
+                    "text": "bonjour",
+                    "words": [{"text": "bonjour", "type": "word", "start": 0.1, "end": 0.5}],
+                },
+                {
+                    "channel_index": 1,
+                    "text": "allo",
+                    "words": [{"text": "allo", "type": "word", "start": 0.2, "end": 0.6}],
+                },
+            ],
+            "audio_duration_secs": 12.7,
+        }
+    )
+
+    assert [t["channel_index"] for t in response["transcripts"]] == [0, 1]
+    assert response["audio_duration_secs"] == 12.7
+
+
+def test_transform_audio_transcription_response_without_transcripts_has_no_transcripts_key():
+    response: Final = _transform({"language_code": "fra", "text": "bonjour"})
+
+    assert "transcripts" not in response
+
+
+def test_transform_audio_transcription_response_wraps_mono_words_as_one_channel():
+    """Fork-only: a mono response carries its raw words as channel 0, like multichannel."""
+    words: Final = [{"text": "bonjour", "type": "word", "start": 0.1, "end": 0.5}]
+    response: Final = _transform({"language_code": "fra", "text": "bonjour", "words": words})
+
+    assert response["transcripts"] == [{"channel_index": 0, "words": words}]
