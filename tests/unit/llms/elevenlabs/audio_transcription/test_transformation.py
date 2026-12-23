@@ -770,6 +770,22 @@ def test_the_billed_duration_prices_the_transcription():
     assert transcription_duration_for_cost(response) == 34.2
 
 
+def test_a_stereo_file_is_priced_once_not_per_channel():
+    """Fork-only: multichannel audio_duration_secs sums the channels; the file is billed once."""
+    from litellm.cost.transcription.calculator import transcription_duration_for_cost
+
+    channel: Final = {"text": "allo", "words": [{"text": "allo", "type": "word", "start": 0.1, "end": 0.5}]}
+    response: Final = _transform(
+        {
+            "transcripts": [{"channel_index": 0, **channel}, {"channel_index": 1, **channel}],
+            "audio_duration_secs": 68.4,
+        }
+    )
+
+    assert response["audio_duration_secs"] == 68.4  # as ElevenLabs sent it
+    assert transcription_duration_for_cost(response) == 34.2
+
+
 def test_transform_audio_transcription_response_without_transcripts_has_no_transcripts_key():
     response: Final = _transform({"language_code": "fra", "text": "bonjour"})
 

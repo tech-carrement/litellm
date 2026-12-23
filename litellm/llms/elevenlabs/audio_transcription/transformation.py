@@ -229,8 +229,11 @@ class ElevenLabsAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
                 response["audio_duration_secs"] = duration
                 # The duration ElevenLabs bills, as OpenAI's `duration`: the cost then
                 # uses it instead of measuring the upload, which libsndfile cannot do
-                # for MP3 on every build (arm64 image: every MP3 cost 0.0).
-                response["duration"] = duration
+                # for MP3 on every build (arm64 image: every MP3 cost 0.0). In
+                # multichannel audio_duration_secs is the SUM of the channels (68.4 s
+                # for a 34.2 s stereo file) while the file is billed once.
+                channels: Final = len(transcripts) if isinstance(transcripts, list) and transcripts else 1
+                response["duration"] = float(duration) / channels
 
             # Store full response in hidden params
             response.hidden_params = _HIDDEN_PARAMS.validate_python(response_json)
