@@ -759,6 +759,17 @@ def test_transform_audio_transcription_response_keeps_multichannel_transcripts()
     assert response["audio_duration_secs"] == 12.7
 
 
+def test_the_billed_duration_prices_the_transcription():
+    """Fork-only: audio_duration_secs is the cost's duration, whatever the upload's
+    format (libsndfile reads no MP3 on the arm64 image: every MP3 was priced 0.0)."""
+    from litellm.cost.transcription.calculator import transcription_duration_for_cost
+
+    response: Final = _transform({"language_code": "fra", "text": "allo", "audio_duration_secs": 34.2})
+
+    assert response["duration"] == 34.2
+    assert transcription_duration_for_cost(response) == 34.2
+
+
 def test_transform_audio_transcription_response_without_transcripts_has_no_transcripts_key():
     response: Final = _transform({"language_code": "fra", "text": "bonjour"})
 

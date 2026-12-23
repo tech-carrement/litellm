@@ -227,6 +227,10 @@ class ElevenLabsAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
             duration: Final = response_object.get("audio_duration_secs")
             if duration is not None:
                 response["audio_duration_secs"] = duration
+                # The duration ElevenLabs bills, as OpenAI's `duration`: the cost then
+                # uses it instead of measuring the upload, which libsndfile cannot do
+                # for MP3 on every build (arm64 image: every MP3 cost 0.0).
+                response["duration"] = duration
 
             # Store full response in hidden params
             response.hidden_params = _HIDDEN_PARAMS.validate_python(response_json)
